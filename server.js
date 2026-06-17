@@ -287,8 +287,129 @@ async function getNews(home, away) {
 }
 
 // ─────────────────────────────────────────────
-// ENDPOINT: /xg
+// TRANSFERMARKT — LESÕES E SUSPENSÕES
+// Resolve dinamicamente o ID do clube via pesquisa (não depende de tabela fixa)
 // ─────────────────────────────────────────────
+async function resolveTransfermarktClub(teamName) {
+  const cacheKey = `tm_club_${normalizeName(teamName)}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const query = encodeURIComponent(teamName);
+    const url = `https://www.transfermarkt.us/schnellsuche/ergebnis/schnellsuche?query=${query}`;
+    const res = await axios.get(url, { headers: HEADERS, timeout: 10000 });
+    const $ = cheerio.load(res.data);
+
+    let bestMatch = null;
+
+    // Transfermarkt search results: club links follow /slug/startseite/verein/ID pattern
+    $('a[href*="/startseite/verein/"]').each((i, el) => {
+      if (bestMatch) return;
+      const href = $(el).attr('href');
+      const text = $(el).text().trim();
+      if (!href || !text) return;
+      if (teamMatch(text, teamName)) {
+        const match = href.match(/\/([^\/]+)\/startseite\/verein\/(\d+)/);
+        if (match) {
+          bestMatch = { slug: match[1], id: match[2], name: text };
+        }
+      }
+    });
+
+    // Fallback: take the first club result even without exact name match
+    if (!bestMatch) {
+      const firstLink = $('a[href*="/startseite/verein/"]').first();
+      const href = firstLink.attr('href');
+      if (href) {
+        const match = href.match(/\/([^\/]+)\/startseite\/verein\/(\d+)/);
+        if (match) {
+          bestMatch = { slug: match[1], id: match[2], name: firstLink.text().trim() };
+        }
+      }
+    }
+
+    if (bestMatch) {
+      cache.set(cacheKey, bestMatch, 86400 * 7); // cache 7 dias — IDs de clube não mudam
+      return bestMatch;
+    }
+    return null;
+  } catch(e) {
+    console.error('Transfermarkt club resolve error:', e.message);
+    return null;
+  }
+}
+
+async function getTransfermarktInjuries(teamName) {
+  const club = await resolveTransfermarktClub(teamName);
+  if (!club) return null;
+
+  const cacheKey = `tm_injuries_${club.id}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const url = `https://www.transfermarkt.us/${club.slug}/sperrenundverletzungen/verein/${club.id}`;
+    const res = await axios.get(url, { headers: HEADERS, timeout: 10000 });
+    const $ = cheerio.load(res.data);
+
+    const players = [];
+
+    // The injuries/suspensions table — rows contain player name, position, reason, and expected return
+    $('table.items tbody tr').each((i, el) => {
+      const row = $(el);
+      const playerName = row.find('td.hauptlink a').first().text().trim() || row.find('a[title]').first().attr('title');
+      const position = row.find('td').eq(1).text().trim();
+      // Reason is usually in a td with class or just plain text — varies by table type (injuries vs suspensions)
+      const cells = row.find('td').map((j, td) => $(td).text().trim()).get();
+      const reason = cells.find(c => /injury|verletzung|suspension|sperre|knie|muscul|lesão|ligament/i.test(c)) || cells[cells.length - 2] || '';
+      const returnDate = cells[cells.length - 1] || '';
+
+      if (playerName && playerName.length > 1) {
+        players.push({
+          player: playerName,
+          position: position || '—',
+          reason: reason || 'Indisponível',
+          expectedReturn: returnDate || '—'
+        });
+      }
+    });
+
+    const result = {
+      team: club.name,
+      players: players.slice(0, 15), // top 15 most relevant
+      fetchedAt: new Date().toISOString(),
+      source: 'Transfermarkt'
+    };
+
+    cache.set(cacheKey, result, 3600 * 6); // cache 6h — lesões mudam pouco ao longo do dia
+    return result;
+  } catch(e) {
+    console.error('Transfermarkt injuries error:', e.message);
+    return null;
+  }
+}
+
+// ─────────────────────────────────────────────
+// ENDPOINT: /injuries
+// ─────────────────────────────────────────────
+app.get('/injuries', async (req, res) => {
+  const { team } = req.query;
+  if (!team) return res.status(400).json({ error: 'team é obrigatório' });
+
+  try {
+    const data = await getTransfermarktInjuries(team);
+    if (!data) {
+      return res.status(404).json({ error: `Não foi possível encontrar dados de lesões/suspensões para "${team}"`, players: [] });
+    }
+    res.json(data);
+  } catch(e) {
+    console.error('Injuries endpoint error:', e.message);
+    res.status(500).json({ error: 'Erro interno', players: [] });
+  }
+});
+
+
 app.get('/xg', async (req, res) => {
   const { home, away, league } = req.query;
   if (!home || !away) return res.status(400).json({ error: 'home e away são obrigatórios' });
@@ -331,11 +452,24 @@ app.get('/news', async (req, res) => {
   if (!home || !away) return res.status(400).json({ error: 'home e away são obrigatórios' });
 
   try {
-    const data = await getNews(home, away);
-    res.json(data);
+    // Run news + injuries in parallel for speed
+    const [newsData, homeInjuries, awayInjuries] = await Promise.all([
+      getNews(home, away),
+      getTransfermarktInjuries(home).catch(() => null),
+      getTransfermarktInjuries(away).catch(() => null)
+    ]);
+
+    res.json({
+      ...newsData,
+      injuries: {
+        home: homeInjuries ? homeInjuries.players : [],
+        away: awayInjuries ? awayInjuries.players : [],
+        source: 'Transfermarkt'
+      }
+    });
   } catch(e) {
     console.error('News endpoint error:', e.message);
-    res.json({ news: [], error: e.message });
+    res.json({ news: [], injuries: { home: [], away: [] }, error: e.message });
   }
 });
 
@@ -355,6 +489,110 @@ app.get('/leagues', (req, res) => {
 app.post('/cache/clear', (req, res) => {
   cache.flushAll();
   res.json({ message: 'Cache limpo com sucesso' });
+});
+
+// ─────────────────────────────────────────────
+// GROQ LLM — ANÁLISE CONTEXTUAL ESTRUTURADA
+// Transforma notícias + lesões em ajustes de lambda usáveis pelo Dixon-Coles
+// Requer GROQ_API_KEY nas variáveis de ambiente do Render (gratuito em console.groq.com)
+// ─────────────────────────────────────────────
+async function analyzeContextWithGroq(home, away, newsItems, injuriesHome, injuriesAway) {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) return null;
+
+  const injuriesHomeText = injuriesHome.length > 0
+    ? injuriesHome.map(p => `${p.player} (${p.position}) — ${p.reason}, regresso: ${p.expectedReturn}`).join('; ')
+    : 'Sem lesões/suspensões reportadas';
+  const injuriesAwayText = injuriesAway.length > 0
+    ? injuriesAway.map(p => `${p.player} (${p.position}) — ${p.reason}, regresso: ${p.expectedReturn}`).join('; ')
+    : 'Sem lesões/suspensões reportadas';
+  const newsText = newsItems.length > 0 ? newsItems.join('; ') : 'Sem notícias relevantes encontradas';
+
+  const prompt = `Analisa o contexto deste jogo de futebol e devolve APENAS um JSON válido, sem texto adicional, sem markdown.
+
+Jogo: ${home} (casa) vs ${away} (fora)
+
+Lesões/Suspensões ${home}: ${injuriesHomeText}
+Lesões/Suspensões ${away}: ${injuriesAwayText}
+
+Notícias recentes: ${newsText}
+
+Avalia o impacto destas informações na força ofensiva esperada de cada equipa. Considera apenas ausências de jogadores claramente importantes (titulares habituais, melhores marcadores, capitães) — ignora jogadores secundários ou reservas.
+
+Devolve exatamente este formato JSON:
+{
+  "ajuste_xg_casa": <número entre -0.30 e 0.10, multiplicador relativo ao lambda base>,
+  "ajuste_xg_fora": <número entre -0.30 e 0.10>,
+  "confianca": "<baixa|media|alta>",
+  "resumo": "<resumo em português, máximo 25 palavras, explicando o principal motivo do ajuste>"
+}
+
+Se não houver informação relevante o suficiente para justificar um ajuste, devolve ajustes a 0 e confiança "baixa".`;
+
+  try {
+    const res = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+      model: 'llama-3.3-70b-versatile',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.2,
+      max_tokens: 400,
+      response_format: { type: 'json_object' }
+    }, {
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 15000
+    });
+
+    const content = res.data.choices[0].message.content;
+    const parsed = JSON.parse(content);
+
+    // Safety clamps — never let the LLM swing the model wildly
+    parsed.ajuste_xg_casa = Math.max(-0.30, Math.min(0.10, parseFloat(parsed.ajuste_xg_casa) || 0));
+    parsed.ajuste_xg_fora = Math.max(-0.30, Math.min(0.10, parseFloat(parsed.ajuste_xg_fora) || 0));
+
+    return parsed;
+  } catch(e) {
+    console.error('Groq analysis error:', e.message);
+    return null;
+  }
+}
+
+// ─────────────────────────────────────────────
+// ENDPOINT: /analyze-context
+// ─────────────────────────────────────────────
+app.post('/analyze-context', async (req, res) => {
+  const { home, away, news, injuriesHome, injuriesAway } = req.body;
+  if (!home || !away) return res.status(400).json({ error: 'home e away são obrigatórios' });
+
+  const cacheKey = `llm_ctx_${normalizeName(home)}_${normalizeName(away)}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return res.json({ ...cached, fromCache: true });
+
+  try {
+    const result = await analyzeContextWithGroq(
+      home, away,
+      news || [],
+      injuriesHome || [],
+      injuriesAway || []
+    );
+
+    if (!result) {
+      return res.status(503).json({
+        error: 'Análise por IA não disponível (sem GROQ_API_KEY configurada ou erro na chamada)',
+        ajuste_xg_casa: 0,
+        ajuste_xg_fora: 0,
+        confianca: 'baixa',
+        resumo: 'Sem ajuste — análise contextual não disponível'
+      });
+    }
+
+    cache.set(cacheKey, result, 3600 * 3); // cache 3h
+    res.json(result);
+  } catch(e) {
+    console.error('Analyze-context endpoint error:', e.message);
+    res.status(500).json({ error: 'Erro interno', ajuste_xg_casa: 0, ajuste_xg_fora: 0 });
+  }
 });
 
 app.listen(PORT, () => {
