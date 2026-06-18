@@ -19,10 +19,49 @@ const HEADERS = {
 };
 
 // ─────────────────────────────────────────────
-// PING — testar se o backend está ativo
+// GESTOR DE QUOTA DIÁRIA
+// Evita esgotar os limites gratuitos do NewsAPI e API-Football.
+// Reinicia automaticamente à meia-noite (UTC) via chave de cache datada.
 // ─────────────────────────────────────────────
+const DAILY_LIMITS = {
+  newsapi: 90,       // free tier: 100/dia — margem de segurança de 10
+  apifootball: 90,   // free tier: 100/dia — margem de segurança de 10
+};
+
+function getQuotaKey(service) {
+  const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+  return `quota_${service}_${today}`;
+}
+
+function getQuotaUsed(service) {
+  return cache.get(getQuotaKey(service)) || 0;
+}
+
+function incrementQuota(service) {
+  const key = getQuotaKey(service);
+  const current = cache.get(key) || 0;
+  // TTL de 25h garante que mesmo perto da meia-noite a entrada não desaparece antes do dia rolar
+  cache.set(key, current + 1, 25 * 3600);
+  return current + 1;
+}
+
+function hasQuota(service) {
+  return getQuotaUsed(service) < (DAILY_LIMITS[service] || Infinity);
+}
+
+
 app.get('/ping', (req, res) => {
   res.json({ status: 'ok', message: 'BetAnalytics Backend ativo!', timestamp: new Date().toISOString() });
+});
+
+// ─────────────────────────────────────────────
+// QUOTA — estado de uso diário das APIs limitadas
+// ─────────────────────────────────────────────
+app.get('/quota-status', (req, res) => {
+  res.json({
+    newsapi: { used: getQuotaUsed('newsapi'), limit: DAILY_LIMITS.newsapi },
+    apifootball: { used: getQuotaUsed('apifootball'), limit: DAILY_LIMITS.apifootball },
+  });
 });
 
 // ─────────────────────────────────────────────
@@ -229,8 +268,139 @@ async function getFromFootballData(home, away, league, apiKey) {
 }
 
 // ─────────────────────────────────────────────
+// API-FOOTBALL — usado APENAS como reforço para ligas que o Understat não cobre
+// (ex: Portugal). Resolve o ID da liga dinamicamente via pesquisa, com cache,
+// e respeita a quota diária gratuita (100/dia).
+// ─────────────────────────────────────────────
+const APIFOOTBALL_LEAGUE_HINTS = {
+  // IDs confirmados manualmente para as ligas do utilizador sem cobertura Understat — evita
+  // gastar quota a pesquisar sempre que possível. Outras ligas caem na pesquisa dinâmica abaixo.
+  'portugal 1': 94,
+  'portugal 2': 95,
+};
+
+async function resolveApiFootballLeagueId(liga) {
+  const key = liga.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  if (APIFOOTBALL_LEAGUE_HINTS[key]) return APIFOOTBALL_LEAGUE_HINTS[key];
+
+  const cacheKey = `apif_league_${key}`;
+  const cached = cache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const apiKey = process.env.APIFOOTBALL_KEY;
+  if (!apiKey || !hasQuota('apifootball')) return null;
+
+  try {
+    incrementQuota('apifootball');
+    const res = await axios.get('https://v3.football.api-sports.io/leagues', {
+      headers: { 'x-apisports-key': apiKey },
+      params: { search: liga },
+      timeout: 8000
+    });
+    const leagues = res.data.response || [];
+    const leagueId = leagues.length > 0 ? leagues[0].league.id : null;
+    cache.set(cacheKey, leagueId, 86400 * 30); // cache 30 dias — IDs de liga não mudam
+    return leagueId;
+  } catch(e) {
+    console.error('API-Football league resolve error:', e.message);
+    return null;
+  }
+}
+
+async function getXGFromApiFootball(home, away, league) {
+  const apiKey = process.env.APIFOOTBALL_KEY;
+  if (!apiKey) return null;
+  if (!hasQuota('apifootball')) return null;
+
+  const leagueId = await resolveApiFootballLeagueId(league);
+  if (!leagueId) return null;
+
+  const season = new Date().getMonth() >= 6 ? new Date().getFullYear() : new Date().getFullYear() - 1; // temporada europeia: julho-junho
+
+  async function getTeamStats(teamName) {
+    const teamCacheKey = `apif_team_${normalizeName(teamName)}_${leagueId}_${season}`;
+    const cachedTeam = cache.get(teamCacheKey);
+    if (cachedTeam !== undefined) return cachedTeam;
+
+    if (!hasQuota('apifootball')) return null;
+
+    try {
+      incrementQuota('apifootball');
+      const teamRes = await axios.get('https://v3.football.api-sports.io/teams', {
+        headers: { 'x-apisports-key': apiKey },
+        params: { search: teamName },
+        timeout: 8000
+      });
+      const teams = teamRes.data.response || [];
+      if (teams.length === 0) { cache.set(teamCacheKey, null, 3600); return null; }
+      const teamId = teams[0].team.id;
+
+      if (!hasQuota('apifootball')) return null;
+      incrementQuota('apifootball');
+      const statsRes = await axios.get('https://v3.football.api-sports.io/teams/statistics', {
+        headers: { 'x-apisports-key': apiKey },
+        params: { team: teamId, league: leagueId, season },
+        timeout: 8000
+      });
+      const stats = statsRes.data.response;
+      if (!stats) { cache.set(teamCacheKey, null, 3600); return null; }
+
+      const goalsForAvg = parseFloat(stats.goals?.for?.average?.total) || 1.3;
+      const goalsAgainstAvg = parseFloat(stats.goals?.against?.average?.total) || 1.2;
+
+      const result = { goalsForAvg, goalsAgainstAvg };
+      cache.set(teamCacheKey, result, 3600 * 6);
+      return result;
+    } catch(e) {
+      console.error('API-Football team stats error:', e.message);
+      return null;
+    }
+  }
+
+  const [homeStats, awayStats] = await Promise.all([getTeamStats(home), getTeamStats(away)]);
+  if (!homeStats || !awayStats) return null;
+
+  const xgH = Math.max(0.3, (homeStats.goalsForAvg + awayStats.goalsAgainstAvg) / 2 * 1.06);
+  const xgA = Math.max(0.3, (awayStats.goalsForAvg + homeStats.goalsAgainstAvg) / 2 * 0.94);
+
+  return {
+    xgH: parseFloat(xgH.toFixed(2)),
+    xgA: parseFloat(xgA.toFixed(2)),
+    source: 'API-Football',
+    note: 'Baseado em médias de golos (não xG real) — usado para ligas sem cobertura Understat'
+  };
+}
+
+// ─────────────────────────────────────────────
 // NOTÍCIAS — Google News RSS (sem API key)
 // ─────────────────────────────────────────────
+async function getNewsFromNewsAPI(team) {
+  const apiKey = process.env.NEWSAPI_KEY;
+  if (!apiKey) return [];
+  if (!hasQuota('newsapi')) return []; // quota esgotada — falha silenciosa, RSS continua a funcionar
+
+  try {
+    const query = encodeURIComponent(`"${team}" (lesão OR injury OR suspension OR lineup OR escalação)`);
+    const url = `https://newsapi.org/v2/everything?q=${query}&language=pt&sortBy=publishedAt&pageSize=5&apiKey=${apiKey}`;
+    incrementQuota('newsapi');
+    const res = await axios.get(url, { timeout: 8000 });
+    const articles = res.data.articles || [];
+    return articles.map(a => `[${team} · NewsAPI] ${a.title}${a.publishedAt ? ' (' + new Date(a.publishedAt).toLocaleDateString('pt-PT') + ')' : ''}`);
+  } catch(e) {
+    // Tenta em inglês se português não devolver nada útil (NewsAPI tem cobertura PT limitada)
+    try {
+      const query = encodeURIComponent(`"${team}" (injury OR suspension OR lineup)`);
+      const url = `https://newsapi.org/v2/everything?q=${query}&language=en&sortBy=publishedAt&pageSize=5&apiKey=${apiKey}`;
+      const res = await axios.get(url, { timeout: 8000 });
+      const articles = res.data.articles || [];
+      return articles.map(a => `[${team} · NewsAPI EN] ${a.title}`);
+    } catch(e2) {
+      console.error('NewsAPI error:', e2.message);
+      return [];
+    }
+  }
+}
+
 async function getNews(home, away) {
   const cacheKey = `news_${normalizeName(home)}_${normalizeName(away)}`;
   const cached = cache.get(cacheKey);
@@ -267,6 +437,13 @@ async function getNews(home, away) {
         }
       });
     } catch(e) {}
+
+    // Reforço: NewsAPI em paralelo, só se houver chave configurada e quota disponível.
+    // Falha silenciosa por design — o RSS já garante que sempre há alguma cobertura.
+    try {
+      const newsApiResults = await getNewsFromNewsAPI(team);
+      news.push(...newsApiResults);
+    } catch(e) {}
   }
 
   // Match-specific news
@@ -281,7 +458,11 @@ async function getNews(home, away) {
     });
   } catch(e) {}
 
-  const result = { news: news.slice(0, 10), fetchedAt: new Date().toISOString() };
+  const result = {
+    news: news.slice(0, 10),
+    fetchedAt: new Date().toISOString(),
+    newsApiQuota: process.env.NEWSAPI_KEY ? { used: getQuotaUsed('newsapi'), limit: DAILY_LIMITS.newsapi } : null
+  };
   cache.set(cacheKey, result, 1800); // 30 min cache
   return result;
 }
@@ -422,7 +603,13 @@ app.get('/xg', async (req, res) => {
     // Try Understat first (melhor fonte de xG real)
     let data = await getXGFromUnderstat(home, away, league || '');
 
-    // Fallback: football-data.org se tiver API key
+    // API-Football: usado especificamente quando a LIGA não tem cobertura Understat
+    // (ex: Portugal) — não é um fallback genérico, é direcionado à lacuna conhecida.
+    if (!data && getUnderstatLeague(league || '') === null) {
+      data = await getXGFromApiFootball(home, away, league || '');
+    }
+
+    // Fallback final: football-data.org se tiver API key
     if (!data) {
       const apiKey = req.headers['x-fd-key'] || process.env.FOOTBALL_DATA_KEY;
       data = await getFromFootballData(home, away, league || '', apiKey);
